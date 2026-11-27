@@ -8,6 +8,9 @@ const LOG2 = (() => {
   return t;
 })();
 
+/** zlib calls, the bytes they wrote and (main's whole-image trials) read: a deterministic measure of screening work. */
+export const screenWork = { calls: 0, out: 0, full: 0 };
+
 function rowOf(all, t, y, height, stride) {
   return all.subarray((t * height + y) * stride, (t * height + y + 1) * stride);
 }
@@ -86,7 +89,9 @@ function brute(all, height, stride, { level = 4, context = 32768, strategy = con
       trial.set(rowOf(all, t, y, height, stride), 1);
       const opts = { level, memLevel: 9, strategy };
       if (before.length > 0) opts.dictionary = before;
+      screenWork.calls++;
       let cost = deflateSync(trial, opts).length;
+      screenWork.out += cost;
       if (t === prevType) cost -= 0.5;
       if (cost < best) {
         best = cost;
@@ -115,28 +120,33 @@ function zlibCost(raw, at, n, level, context, buf) {
   const before = raw.subarray(Math.max(0, at - context), at);
   const opts = { level, memLevel: 9 };
   if (before.length > 0) opts.dictionary = before;
-  return deflateSync(buf.subarray(0, n), opts).length;
+  screenWork.calls++;
+  const z = deflateSync(buf.subarray(0, n), opts).length;
+  screenWork.out += z;
+  return z;
 }
 
 /**
  * Strips: rows taken `rows` at a time, every row of a strip one filter, the five compressed by zlib at `level` after
  * the `context` bytes written before the strip; the smallest kept (ties to the previous strip's type).
  */
-function strips(all, height, stride, { rows = 16, level = 6, context = 32768 } = {}) {
-  const row1 = stride + 1, types = new Uint8Array(height), raw = new Uint8Array(height * row1), buf = new Uint8Array(rows * row1);
-  let prevType = 0;
+function strips(all, height, stride, { rows = 16, level = 6, context = 32768, ahead = 0, extra = [] } = {}) {
+  const row1 = stride + 1, types = new Uint8Array(height), raw = new Uint8Array(height * row1), buf = new Uint8Array((rows + ahead) * row1);
+  const candidates = [0, 1, 2, 3, 4].map((t) => new Uint8Array(height).fill(t));
+  for (const strategy of extra) candidates.push(chooseFilters(all, height, stride, strategy));
+  let prev = 0;
   for (let y0 = 0; y0 < height; y0 += rows) {
-    const y1 = Math.min(height, y0 + rows), at = y0 * row1;
-    let best = Infinity, type = 0;
-    for (let t = 0; t < 5; t++) {
-      types.fill(t, y0, y1);
-      fillRows(buf, 0, all, types, y0, y1, height, stride);
-      const cost = zlibCost(raw, at, (y1 - y0) * row1, level, context, buf) - (t === prevType ? 0.5 : 0);
-      if (cost < best) { best = cost; type = t; }
+    const y1 = Math.min(height, y0 + rows), ye = Math.min(height, y1 + ahead), at = y0 * row1;
+    let best = Infinity, pick = 0;
+    for (let c = 0; c < candidates.length; c++) {
+      types.set(candidates[c].subarray(y0, ye), y0);
+      fillRows(buf, 0, all, types, y0, ye, height, stride);
+      const cost = zlibCost(raw, at, (ye - y0) * row1, level, context, buf) - (c === prev ? 0.5 : 0);
+      if (cost < best) { best = cost; pick = c; }
     }
-    types.fill(type, y0, y1);
+    types.set(candidates[pick].subarray(y0, y1), y0);
     fillRows(raw, at, all, types, y0, y1, height, stride);
-    prevType = type;
+    prev = pick;
   }
   return types;
 }
@@ -145,13 +155,20 @@ function strips(all, height, stride, { rows = 16, level = 6, context = 32768 } =
  * Refines `types` in place: each block of `rows` rows tries the five filters, weighed by zlib on the block and the
  * `ahead` rows after it (the current types there) after the bytes before it; `passes` sweeps top to bottom.
  */
-export function refineFilters(all, height, stride, types, { rows = 4, ahead = 16, level = 6, context = 32768, passes = 2 } = {}) {
+export function refineFilters(all, height, stride, types, { rows = 4, ahead = 16, level = 6, context = 32768, passes = 2, near = Infinity } = {}) {
   const row1 = stride + 1, buf = new Uint8Array((rows + ahead) * row1);
+  const edge = new Int32Array(height + 1).fill(height * 2);
+  for (let y = 1; y < height; y++) if (types[y] !== types[y - 1]) edge[y] = 0;
+  for (let y = 1; y <= height; y++) edge[y] = Math.min(edge[y], edge[y - 1] + 1);
+  for (let y = height - 1; y >= 0; y--) edge[y] = Math.min(edge[y], edge[y + 1] + 1);
   const raw = assemble(all, types, height, stride);
   for (let pass = 0; pass < passes; pass++) {
     let changed = 0;
     for (let y0 = 0; y0 < height; y0 += rows) {
       const y1 = Math.min(height, y0 + rows), ye = Math.min(height, y1 + ahead), at = y0 * row1;
+      let close = false;
+      for (let y = y0; y < y1 && !close; y++) close = edge[y] <= near;
+      if (!close) continue;
       const save = types.slice(y0, y1);
       fillRows(buf, 0, all, types, y1, ye, height, stride);
       buf.copyWithin((y1 - y0) * row1, 0, (ye - y1) * row1);
@@ -187,13 +204,18 @@ function dupUp(all, height, stride) {
   return types;
 }
 
+const EDGE = { refine: { rows: 24, level: 9, extra: ['pairs'] }, rows: 4, ahead: 8, level: 6, passes: 1, near: 8 };
+
 /**
- * Filter types for `strategy`: 0..4 (fixed), 'minsum', 'entropy', 'pairs', 'brute', 'brute9', 'dupup', or an object
- * {rows, level, context} for strips of rows.
+ * Filter types for `strategy`: 0..4 (fixed), 'minsum', 'entropy', 'pairs', 'brute', 'brute9', 'dupup', 'edge' (pairs-aware
+ * strips refined near filter changes), or an object: {rows, level, context, ahead, extra} strips or
+ * {refine, rows, ahead, level, passes, near}.
  */
 export function chooseFilters(all, height, stride, strategy) {
+  if (strategy === 'edge') return chooseFilters(all, height, stride, EDGE);
   if (typeof strategy === 'number') return new Uint8Array(height).fill(strategy);
   if (strategy === 'dupup') return dupUp(all, height, stride);
+  if (typeof strategy === 'object' && strategy.refine !== undefined) return refineFilters(all, height, stride, chooseFilters(all, height, stride, strategy.refine), strategy);
   if (typeof strategy === 'object') return strips(all, height, stride, strategy);
   if (strategy === 'brute') return brute(all, height, stride);
   if (strategy === 'brute9') return brute(all, height, stride, { level: 9 });

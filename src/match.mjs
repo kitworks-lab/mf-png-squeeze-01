@@ -34,6 +34,25 @@ export function matchLen(raw, rle, lo, p, pos, maxLen, len = 0) {
   return len < maxLen ? len : maxLen;
 }
 
+/** w[i - lo]: raw[i..i + 3] little-endian (zero past the end), for i in [lo, hi). */
+function words(raw, lo, hi) {
+  const w = new Int32Array(hi - lo), n = raw.length;
+  for (let i = lo; i < hi; i++) w[i - lo] = raw[i] | (i + 1 < n ? raw[i + 1] << 8 : 0) | (i + 2 < n ? raw[i + 2] << 16 : 0) | (i + 3 < n ? raw[i + 3] << 24 : 0);
+  return w;
+}
+
+/** matchLen by four bytes at a time (whole equal runs at once); equal results. */
+function matchLenW(w, rle, lo, p, pos, maxLen, len) {
+  while (len < maxLen) {
+    const a = p + len - lo, b = pos + len - lo, x = w[a] ^ w[b];
+    if (x !== 0) { len += (31 - Math.clz32(x & -x)) >> 3; break; }
+    const ra = rle[a], rb = rle[b];
+    if (ra !== rb) { len += ra < rb ? ra : rb; break; }
+    len += ra > 4 ? ra : 4;
+  }
+  return len < maxLen ? len : maxLen;
+}
+
 /** PNG-shaped distances worth probing directly: pixel left, two pixels left, one, two, four and eight rows up. */
 export function strideProbes(stride, bpp) {
   const out = [];
@@ -46,7 +65,7 @@ export function strideProbes(stride, bpp) {
 export function createFinder(raw, lo, hi, opts = {}) {
   const bpp = opts.bpp ?? 0;
   return {
-    raw, lo, hi, rle: runLengths(raw, lo, hi),
+    raw, lo, hi, rle: runLengths(raw, lo, hi), w: words(raw, lo, hi),
     period: bpp > 1 ? bpp : 0, per: bpp > 1 ? periodicRuns(raw, lo, hi, bpp) : null,
     depth: opts.depth ?? 96,
     probes: strideProbes(opts.stride ?? 0, bpp),
@@ -68,7 +87,7 @@ function interior(f, i) {
  * (when `record`); returns the new count.
  */
 function treeInsert(f, pos, record, k) {
-  const { raw, rle, lo, son, cd, cl } = f;
+  const { raw, rle, lo, son, cd, cl, w } = f;
   const limit = Math.min(MAXM, f.hi - pos);
   if (limit < 3) return k;
   const h = hash3(raw, pos);
@@ -81,7 +100,7 @@ function treeInsert(f, pos, record, k) {
     const pair = (cur & WMASK) << 1;
     let len = len0 < len1 ? len0 : len1;
     if (raw[cur + len] === raw[pos + len]) {
-      len = matchLen(raw, rle, lo, cur, pos, limit, len + 1);
+      len = matchLenW(w, rle, lo, cur, pos, limit, len + 1);
       if (len > best) {
         best = len;
         if (record) { cd[k] = delta; cl[k++] = len; }
@@ -100,7 +119,7 @@ export function insertAt(f, i) {
 
 /** Fills outLen/outDist from `at` with the Pareto pairs at pos (lengths and distances strictly increasing) and inserts pos; returns count. */
 export function findMatchesAt(f, pos, end, outLen, outDist, at = 0) {
-  const { raw, rle, lo, cd, cl, per, period } = f;
+  const { raw, rle, lo, cd, cl, per, period, w } = f;
   const maxLen = Math.min(MAXM, end - pos);
   const inside = interior(f, pos);
   if (maxLen < 3) { if (!inside) treeInsert(f, pos, false, 0); return 0; }
@@ -111,7 +130,7 @@ export function findMatchesAt(f, pos, end, outLen, outDist, at = 0) {
   }
   if (per !== null && pos >= period && per[pos - lo] >= maxLen) {
     for (let d = 1; d < period; d++) {
-      const len = matchLen(raw, rle, lo, pos - d, pos, maxLen);
+      const len = matchLenW(w, rle, lo, pos - d, pos, maxLen, 0);
       if (len >= 3) { cd[k] = d; cl[k++] = len; }
     }
     cd[k] = period; cl[k++] = maxLen;
@@ -120,7 +139,7 @@ export function findMatchesAt(f, pos, end, outLen, outDist, at = 0) {
     for (let j = 0; j < f.probes.length; j++) {
       const d = f.probes[j];
       if (pos - d < 0) break;
-      const len = per !== null && d === period ? Math.min(per[pos - lo], maxLen) : matchLen(raw, rle, lo, pos - d, pos, maxLen);
+      const len = per !== null && d === period ? Math.min(per[pos - lo], maxLen) : matchLenW(w, rle, lo, pos - d, pos, maxLen, 0);
       if (len >= 3) { cd[k] = d; cl[k++] = len; }
     }
     k = inside ? k : treeInsert(f, pos, true, k);

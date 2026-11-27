@@ -35,33 +35,40 @@ export class BitWriter {
   finish() { this.alignByte(); return this.buf.slice(0, this.pos); }
 }
 
+const PM_KEY = new Float64Array(320), PM_SYM = new Uint16Array(320), PM_W = new Float64Array(16 * 640), PM_F = new Uint8Array(16 * 640);
+
 /** Optimal length-limited code lengths (package-merge). A lone symbol gets a length-1 partner so every code is complete. */
 export function buildCodeLengths(freqs, maxBits) {
-  const out = new Uint8Array(freqs.length);
-  const syms = [];
-  for (let i = 0; i < freqs.length; i++) if (freqs[i] > 0) syms.push(i);
-  const n = syms.length;
+  const out = new Uint8Array(freqs.length), SY = freqs.length <= 320 ? PM_SYM : new Uint16Array(freqs.length);
+  let n = 0, intKeys = true;
+  for (let i = 0; i < freqs.length; i++) {
+    const v = freqs[i];
+    if (v > 0) { SY[n++] = i; if (!(v <= 2 ** 40 && Number.isInteger(v))) intKeys = false; }
+  }
   if (n === 0) return out;
-  if (n === 1) { out[syms[0]] = 1; out[syms[0] === 0 ? 1 : 0] = 1; return out; }
-  syms.sort((a, b) => freqs[a] - freqs[b] || a - b);
-  const w = new Float64Array(n);
-  for (let i = 0; i < n; i++) w[i] = freqs[syms[i]];
-  const flags = [new Uint8Array(n).fill(1)];
-  let prev = w;
-  for (let lv = 1; lv < maxBits; lv++) {
-    const np = prev.length >> 1, m = n + np;
-    const cw = new Float64Array(m), cf = new Uint8Array(m);
+  if (n === 1) { out[SY[0]] = 1; out[SY[0] === 0 ? 1 : 0] = 1; return out; }
+  let syms;
+  if (intKeys && freqs.length <= 320) {
+    const key = PM_KEY.subarray(0, n);
+    for (let i = 0; i < n; i++) key[i] = freqs[SY[i]] * 512 + SY[i];
+    key.sort();
+    for (let i = 0; i < n; i++) SY[i] = key[i] % 512;
+    syms = SY;
+  } else syms = Array.from(SY.subarray(0, n)).sort((x, y) => freqs[x] - freqs[y] || x - y);
+  const big = 2 * n > 640, W = big ? new Float64Array(maxBits * 2 * n) : PM_W, F = big ? new Uint8Array(maxBits * 2 * n) : PM_F, S = big ? 2 * n : 640;
+  for (let i = 0; i < n; i++) { W[i] = freqs[syms[i]]; F[i] = 1; }
+  for (let lv = 1, pl = n; lv < maxBits; lv++) {
+    const np = pl >> 1, m = n + np, po = (lv - 1) * S, co = lv * S;
     for (let a = 0, b = 0, k = 0; k < m; k++) {
-      const pw = b < np ? prev[2 * b] + prev[2 * b + 1] : Infinity;
-      if (a < n && w[a] <= pw) { cw[k] = w[a++]; cf[k] = 1; } else { cw[k] = pw; b++; }
+      const pw = b < np ? W[po + 2 * b] + W[po + 2 * b + 1] : Infinity;
+      if (a < n && W[a] <= pw) { W[co + k] = W[a++]; F[co + k] = 1; } else { W[co + k] = pw; F[co + k] = 0; b++; }
     }
-    flags.push(cf);
-    prev = cw;
+    pl = m;
   }
   for (let lv = maxBits - 1, take = 2 * n - 2; lv >= 0; lv--) {
-    const f = flags[lv];
+    const fo = lv * S;
     let leaves = 0;
-    for (let i = 0; i < take; i++) leaves += f[i];
+    for (let i = 0; i < take; i++) leaves += F[fo + i];
     for (let i = 0; i < leaves; i++) out[syms[i]]++;
     take = 2 * (take - leaves);
   }
