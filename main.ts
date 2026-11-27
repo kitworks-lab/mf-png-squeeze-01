@@ -10,7 +10,8 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const PALETTE_STRATEGIES = [0, 'dupup'];
-const CHANNEL_STRATEGIES = [0, 'dupup', 'brute', { rows: 24, level: 9 }];
+const CHANNEL_STRATEGIES = [0, { rows: 24, level: 9 }];
+const GREY_STRATEGIES = [0, 'brute', { rows: 24, level: 9 }];
 const PALETTE_ORDERS = new Set(['plte-count', 'plte-luminance', 'plte-tsp']);
 const zlibBytes = (raw) => deflateSync(raw, { level: 9, memLevel: 9 }).length;
 
@@ -28,7 +29,7 @@ async function main() {
     for (const form of forms) {
       const stride = width * form.bpp;
       const all = allFiltered(form.samples, width, height, form.bpp);
-      for (const strategy of form.colourType === 3 ? PALETTE_STRATEGIES : CHANNEL_STRATEGIES) {
+      for (const strategy of form.colourType === 3 ? PALETTE_STRATEGIES : form.colourType === 0 ? GREY_STRATEGIES : CHANNEL_STRATEGIES) {
         const types = chooseFilters(all, height, stride, strategy);
         const weight = zlibBytes(assemble(all, types, height, stride)) + chunkBytes(form);
         if (best === null || weight < best.weight) best = { form, all, stride, types, weight };
@@ -38,7 +39,7 @@ async function main() {
     const raw = assemble(all, best.types, height, stride);
     best = null;
     const small = raw.length <= 1 << 20;
-    const idat = deflateOptimal(raw, { stride, bpp: form.bpp, iterations: 20, patience: 4, depth: small ? 512 : 128, zlib: false });
+    const idat = deflateOptimal(raw, { stride, bpp: form.bpp, iterations: 20, patience: 3, depth: small ? 512 : 128, zlib: false });
     return encodePng(width, height, form, idat);
   }
   for (const id of readdirSync(I).sort()) {
