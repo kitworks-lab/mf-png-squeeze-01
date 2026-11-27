@@ -55,6 +55,8 @@ export function buildCodeLengths(freqs, maxBits) {
     for (let i = 0; i < n; i++) SY[i] = key[i] % 512;
     syms = SY;
   } else syms = Array.from(SY.subarray(0, n)).sort((x, y) => freqs[x] - freqs[y] || x - y);
+  if (huffmanLengths(freqs, syms, n, out) <= maxBits) return out;
+  out.fill(0);
   const big = 2 * n > 640, W = big ? new Float64Array(maxBits * 2 * n) : PM_W, F = big ? new Uint8Array(maxBits * 2 * n) : PM_F, S = big ? 2 * n : 640;
   for (let i = 0; i < n; i++) { W[i] = freqs[syms[i]]; F[i] = 1; }
   for (let lv = 1, pl = n; lv < maxBits; lv++) {
@@ -73,6 +75,29 @@ export function buildCodeLengths(freqs, maxBits) {
     take = 2 * (take - leaves);
   }
   return out;
+}
+
+const HF_W = new Float64Array(640), HF_P = new Int32Array(640), HF_D = new Uint8Array(640);
+/**
+ * Unlimited Huffman code lengths of syms[0..n) (ascending by (frequency, symbol)) into out by the two-queue method;
+ * returns the longest. Where it is within the limit it is optimal, so package-merge (which ties alike) is not needed.
+ */
+function huffmanLengths(freqs, syms, n, out) {
+  const W = n <= 320 ? HF_W : new Float64Array(2 * n), P = n <= 320 ? HF_P : new Int32Array(2 * n), Dp = n <= 320 ? HF_D : new Uint8Array(2 * n);
+  for (let i = 0; i < n; i++) W[i] = freqs[syms[i]];
+  let a = 0, b = n, m = n;
+  const take = () => (a < n && (b >= m || W[a] <= W[b]) ? a++ : b++);
+  while (m < 2 * n - 1) {
+    const x = take(), y = take();
+    W[m] = W[x] + W[y]; P[x] = m; P[y] = m; m++;
+  }
+  Dp[m - 1] = 0;
+  let longest = 0;
+  for (let i = m - 2; i >= 0; i--) {
+    Dp[i] = Dp[P[i]] + 1;
+    if (i < n) { out[syms[i]] = Dp[i]; if (Dp[i] > longest) longest = Dp[i]; }
+  }
+  return longest;
 }
 
 /** Canonical RFC 1951 codes, bit-reversed for LSB-first writing. */

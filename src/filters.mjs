@@ -8,8 +8,15 @@ const LOG2 = (() => {
   return t;
 })();
 
-/** zlib calls, the bytes they wrote and (main's whole-image trials) read: a deterministic measure of screening work. */
-export const screenWork = { calls: 0, out: 0, full: 0 };
+/**
+ * Screening work by zlib level: [calls, input bytes, dictionary bytes, output bytes]. A deterministic measure of its
+ * time (main.ts models it from these counts).
+ */
+export const screenWork = {};
+export function zcount(level, n, dict, out) {
+  const r = (screenWork[level] ??= [0, 0, 0, 0]);
+  r[0]++; r[1] += n; r[2] += dict; r[3] += out;
+}
 
 function rowOf(all, t, y, height, stride) {
   return all.subarray((t * height + y) * stride, (t * height + y + 1) * stride);
@@ -89,9 +96,8 @@ function brute(all, height, stride, { level = 4, context = 32768, strategy = con
       trial.set(rowOf(all, t, y, height, stride), 1);
       const opts = { level, memLevel: 9, strategy };
       if (before.length > 0) opts.dictionary = before;
-      screenWork.calls++;
       let cost = deflateSync(trial, opts).length;
-      screenWork.out += cost;
+      zcount(level, trial.length, before.length, cost);
       if (t === prevType) cost -= 0.5;
       if (cost < best) {
         best = cost;
@@ -120,9 +126,8 @@ function zlibCost(raw, at, n, level, context, buf) {
   const before = raw.subarray(Math.max(0, at - context), at);
   const opts = { level, memLevel: 9 };
   if (before.length > 0) opts.dictionary = before;
-  screenWork.calls++;
   const z = deflateSync(buf.subarray(0, n), opts).length;
-  screenWork.out += z;
+  zcount(level, n, before.length, z);
   return z;
 }
 
@@ -204,7 +209,7 @@ function dupUp(all, height, stride) {
   return types;
 }
 
-const EDGE = { refine: { rows: 24, level: 9, extra: ['pairs'] }, rows: 4, ahead: 8, level: 6, passes: 1, near: 8 };
+const EDGE = { refine: { rows: 24, level: 8, context: 8192, extra: ['pairs'] }, rows: 4, ahead: 8, level: 6, context: 8192, passes: 1, near: 8 };
 
 /**
  * Filter types for `strategy`: 0..4 (fixed), 'minsum', 'entropy', 'pairs', 'brute', 'brute9', 'dupup', 'edge' (pairs-aware
@@ -217,7 +222,7 @@ export function chooseFilters(all, height, stride, strategy) {
   if (strategy === 'dupup') return dupUp(all, height, stride);
   if (typeof strategy === 'object' && strategy.refine !== undefined) return refineFilters(all, height, stride, chooseFilters(all, height, stride, strategy.refine), strategy);
   if (typeof strategy === 'object') return strips(all, height, stride, strategy);
-  if (strategy === 'brute') return brute(all, height, stride);
+  if (strategy === 'brute') return brute(all, height, stride, { context: 32768, level: 4 });
   if (strategy === 'brute9') return brute(all, height, stride, { level: 9 });
   return heuristic(all, height, stride, strategy);
 }

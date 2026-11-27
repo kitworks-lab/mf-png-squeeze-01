@@ -1,6 +1,6 @@
 // Zopfli-class zlib encoder: iterated shortest-path LZ77 over a cached match graph, block splitting, exact block choice.
 import { deflateSync, constants } from 'node:zlib';
-import { LEN_SYM, LEN_EXTRA, DIST_SYM, DIST_EXTRA, FIXED_LL, FIXED_DL, BitWriter, countFreqs, calcBlockBits, buildCodeLengths, writeBlock } from './huffman.mjs';
+import { LEN_SYM, LEN_EXTRA, DIST_SYM, DIST_EXTRA, BitWriter, countFreqs, calcBlockBits, buildCodeLengths, writeBlock } from './huffman.mjs';
 import { extractMatchGraph } from './match.mjs';
 import { adler32 } from './png.mjs';
 
@@ -13,7 +13,6 @@ function modelOf(llBits, dBits) {
   for (let l = 258, b = 258; l >= 3; l--) { if (l < 258 && m.len[l] < m.len[l + 1]) b = l; m.nb[l] = b; }
   return m;
 }
-const FIXED_MODEL = modelOf(FIXED_LL, FIXED_DL);
 
 function entropyBits(freq) {
   const out = new Float64Array(freq.length);
@@ -40,10 +39,9 @@ const SEG = [new Int32Array(260), new Float64Array(260), new Int32Array(260), ne
  * l + 1 (m.nb skips them) is skipped where the previous position offered l + 1 from a base no higher: it cannot improve.
  */
 function parse(g, raw, ps, pe, m, ws) {
-  const n = pe - ps, gs = g.start, off = g.offset, el = g.len, ed = g.dist;
+  const n = pe - ps, gs = g.start, off = g.offset, el = g.len, ed = g.dist, es = g.dsym;
   ws.meter.work += n + off[pe - gs] - off[ps - gs];
   const { cost, bt } = ws, lit = m.lit, lenC = m.len, distC = m.dist, NB = m.nb;
-  const dsym = DIST_SYM;
   cost.fill(Infinity, 0, n + 1);
   cost[0] = 0;
   let [pHi, pB, nHi, nB] = SEG, pn = 0;
@@ -54,7 +52,7 @@ function parse(g, raw, ps, pe, m, ws) {
     const e0 = off[i - gs], e1 = off[i - gs + 1];
     if (prevMax === 258 && e1 > e0 && el[e1 - 1] === 258 && lim >= 258) {
       for (let e = e0; e < e1; e++) {
-        const L = el[e], D = ed[e], v = c + distC[dsym[D]] + lenC[L];
+        const L = el[e], D = ed[e], v = c + distC[es[e]] + lenC[L];
         if (v < cost[k + L]) { cost[k + L] = v; bt[k + L] = L | D << 9; }
       }
       pn = 0;
@@ -62,7 +60,7 @@ function parse(g, raw, ps, pe, m, ws) {
     }
     let prev = 2, cn = 0, q = 0;
     for (let e = e1 - 1, mc = Infinity, mdd = 0; e >= e0; e--) {
-      const dv = distC[dsym[ed[e]]];
+      const dv = distC[es[e]];
       if (dv < mc) { mc = dv; mdd = ed[e]; }
       mB[e - e0] = mc; mD[e - e0] = mdd;
     }
@@ -106,6 +104,34 @@ function parse(g, raw, ps, pe, m, ws) {
   }
   return { len: tl, dist: td };
 }
+/** Lazy greedy tokens over the graph (the longest edge unless the next position's is longer): the iterations' start. */
+function lazyParse(g, raw, ps, pe, ws) {
+  const gs = g.start, off = g.offset, el = g.len, ed = g.dist, tl = new Uint16Array(pe - ps), td = new Uint16Array(pe - ps);
+  const longest = (i) => {
+    const e1 = off[i - gs + 1];
+    if (e1 === off[i - gs]) return 0;
+    const L = Math.min(el[e1 - 1], pe - i);
+    return L >= 3 ? L : 0;
+  };
+  ws.meter.work += (pe - ps) >> 2;
+  let cnt = 0;
+  for (let i = ps; i < pe; ) {
+    const L = longest(i);
+    if (L > 0 && !(i + 1 < pe && longest(i + 1) > L)) { tl[cnt] = L; td[cnt++] = ed[off[i - gs + 1] - 1]; i += L; }
+    else { tl[cnt++] = raw[i]; i++; }
+  }
+  return { len: tl.slice(0, cnt), dist: td.slice(0, cnt) };
+}
+
+/** Bits a symbol under model costs extrapolated a step along their last change (momentum), never below half a bit. */
+function extrapolate(cur, prev) {
+  if (prev === null) return cur;
+  const out = new Float64Array(cur.length);
+  for (let i = 0; i < cur.length; i++) out[i] = Math.max(0.5, cur[i] + MOMENTUM * (cur[i] - prev[i]));
+  return out;
+}
+const MOMENTUM = 0.5;
+
 function randomize(freq, rng) {
   for (let i = 0; i < freq.length; i++) {
     rng.s = (Math.imul(rng.s, 1103515245) + 12345) >>> 0;
@@ -114,26 +140,42 @@ function randomize(freq, rng) {
 }
 
 /**
- * Iterated cost-model refinement on raw[ps, pe): the tokens with the smallest exact single-block size. Iterations stop
- * once ws.meter.work (positions, edges and 9 a token parsed) reaches `limit`.
+ * Iterated cost-model refinement on raw[ps, pe): the tokens with the smallest exact single-block size. Without `init`
+ * the start is the lazy parse and a parse seeded by the bytes' own entropy (matches priced from the lazy parse plus
+ * SEED_PENALTY bits); with `init` (a block's tokens) a last pass prices by exact Huffman lengths. Iterations stop once
+ * ws.meter.work (positions, edges and 9 a token parsed) reaches `limit`.
  */
+const SEED_PENALTY = 4;
 function optimizeRange(g, raw, ps, pe, iterations, init, ws, seed = 1, patience = Infinity, minGain = 0, limit = Infinity) {
   let best = null;
   const consider = (tokens) => {
-    const f = countFreqs(tokens), bits = calcBlockBits(f.lit, f.dist, pe - ps, 1);
+    const f = countFreqs(tokens), bits = calcBlockBits(f.lit, f.dist, pe - ps, 0);
     if (!best || bits < best.bits) best = { tokens, bits, lit: f.lit, dist: f.dist };
     return { f, bits };
   };
-  let { f } = consider(init ?? parse(g, raw, ps, pe, FIXED_MODEL, ws));
+  let f;
+  if (init !== null) ({ f } = consider(init));
+  else {
+    const lazy = consider(lazyParse(g, raw, ps, pe, ws)).f, hist = new Float64Array(286);
+    for (let i = ps; i < pe; i++) hist[raw[i]]++;
+    const lit = entropyBits(hist), lb = entropyBits(Float64Array.from(lazy.lit)), pen = SEED_PENALTY;
+    for (let s = 257; s < 286; s++) lit[s] = lb[s] + pen;
+    lit[256] = 15;
+    ({ f } = consider(parse(g, raw, ps, pe, modelOf(lit, entropyBits(Float64Array.from(lazy.dist))), ws)));
+  }
   let sl = Float64Array.from(f.lit), sd = Float64Array.from(f.dist), last = -1, w = 0;
   const rng = { s: seed };
+  let pl = null, pd = null;
   for (let it = 0, stale = 0; it < iterations && stale < patience && ws.meter.work < limit; it++) {
     const before = best.bits;
-    const r = consider(parse(g, raw, ps, pe, modelOf(entropyBits(sl), entropyBits(sd)), ws));
+    const bl = entropyBits(sl), bd = entropyBits(sd);
+    const r = consider(parse(g, raw, ps, pe, modelOf(extrapolate(bl, pl), extrapolate(bd, pd)), ws));
+    pl = bl; pd = bd;
     if (it > 3 && r.bits === last) {
       sl = Float64Array.from(best.lit); sd = Float64Array.from(best.dist);
       randomize(sl, rng); randomize(sd, rng); w = 0.5;
       sl[256] = 1;
+      pl = null; pd = null;
     } else {
       for (let i = 0; i < 286; i++) sl[i] = r.f.lit[i] + w * sl[i];
       for (let i = 0; i < 30; i++) sd[i] = r.f.dist[i] + w * sd[i];
@@ -141,10 +183,9 @@ function optimizeRange(g, raw, ps, pe, iterations, init, ws, seed = 1, patience 
     last = r.bits;
     stale = best.bits < before - before * minGain ? 0 : stale + 1;
   }
-  consider(parse(g, raw, ps, pe, modelOf(huffBits(best.lit), huffBits(best.dist)), ws));
+  if (init !== null) consider(parse(g, raw, ps, pe, modelOf(huffBits(best.lit), huffBits(best.dist)), ws));
   return best;
 }
-
 function addRange(tokens, a, b, lit, dist) {
   const tl = tokens.len, td = tokens.dist;
   for (let i = a; i < b; i++) {
@@ -173,7 +214,7 @@ function splitCosts(tokens, pos, a, b, whole, xs, out) {
     for (let i = 0; i < 286; i++) rl[i] = whole.lit[i] - lit[i];
     for (let i = 0; i < 30; i++) rd[i] = whole.dist[i] - dist[i];
     lit[256] = 1; rl[256] = 1;
-    out[j] = calcBlockBits(lit, dist, pos[xs[j]] - pos[a], 1) + calcBlockBits(rl, rd, pos[b] - pos[xs[j]], 1);
+    out[j] = calcBlockBits(lit, dist, pos[xs[j]] - pos[a], 0) + calcBlockBits(rl, rd, pos[b] - pos[xs[j]], 0);
     lit[256] = 0;
   }
 }
@@ -210,7 +251,7 @@ function splitPoints(tokens, pos, maxBlocks) {
     if (b - a < 10) done.add(a);
     else {
       const [m, v] = findSplit(tokens, pos, a, b);
-      if (m <= a || m >= b || v >= rangeBits(tokens, pos, a, b) - 8) done.add(a);
+      if (m <= a || m >= b || v >= rangeBits(tokens, pos, a, b) - SPLIT_MIN) done.add(a);
       else { splits.push(m); splits.sort((x, y) => x - y); }
     }
     let bestSize = -1;
@@ -223,10 +264,13 @@ function splitPoints(tokens, pos, maxBlocks) {
   return splits;
 }
 
+// Graph building charged to the meter in parse units: per position, per tree step and per edge kept.
+const GRAPH_N = 2, GRAPH_STEP = 0.39, GRAPH_EDGE = 3.6;
+const SPLIT_MIN = 8, BLOCK_MIN_GAIN = 0.0007;
 const sliceTokens = (t, a, b) => ({ len: t.len.slice(a, b), dist: t.dist.slice(a, b) });
 
 /** Blocks [{tokens, ps, pe}] for raw[s, e) from the tokens `tk` of the whole: split, each block re-optimized; and bits. */
-function splitAndRefine(g, raw, s, e, tk, o, ws) {
+function splitAndRefine(g, raw, s, e, tk, o, ws, cache, patience) {
   const T = tk.len.length, pos = new Uint32Array(T + 1);
   for (let i = 0; i < T; i++) pos[i + 1] = pos[i] + (tk.dist[i] ? tk.len[i] : 1);
   const splits = o.maxBlocks > 1 ? splitPoints(tk, pos, o.maxBlocks) : [];
@@ -234,7 +278,10 @@ function splitAndRefine(g, raw, s, e, tk, o, ws) {
   let total = 0;
   for (let i = 0; i <= splits.length; i++) {
     const a = i === 0 ? 0 : splits[i - 1], b = i === splits.length ? T : splits[i];
-    const r = optimizeRange(g, raw, s + pos[a], s + pos[b], splits.length ? o.blockIterations : 0, sliceTokens(tk, a, b), ws, o.seed, o.blockPatience, 0, ws.meter.limit);
+    const key = (s + pos[a]) * 4294967296 + s + pos[b];
+    const share = ws.meter.work + Math.max(0, ws.meter.limit - ws.meter.work) * (pos[b] - pos[a]) / (pos[T] - pos[a]);
+    const r = cache.get(key) ?? optimizeRange(g, raw, s + pos[a], s + pos[b], splits.length ? o.blockIterations : 0, sliceTokens(tk, a, b), ws, o.seed, patience, BLOCK_MIN_GAIN, share);
+    cache.set(key, r);
     blocks.push({ tokens: r.tokens, ps: s + pos[a], pe: s + pos[b] });
     total += r.bits;
   }
@@ -258,13 +305,15 @@ const joinTokens = (blocks) => {
  */
 function optimizeSegment(raw, s, e, o, ws) {
   const g = extractMatchGraph(raw, s, e, o), meter = ws.meter;
+  meter.work += GRAPH_N * (e - s) + GRAPH_STEP * g.steps + GRAPH_EDGE * g.count;
   meter.limit = meter.work + meter.rate * (e - s) + meter.spare;
   meter.whole = meter.work + 0.6 * (meter.limit - meter.work);
   const whole = optimizeRange(g, raw, s, e, o.iterations, null, ws, o.seed, o.patience, o.minGain, ws.meter.whole);
-  let best = splitAndRefine(g, raw, s, e, whole.tokens, o, ws);
+  const cache = new Map();
+  let best = splitAndRefine(g, raw, s, e, whole.tokens, o, ws, cache, o.blockPatience);
   if (whole.bits <= best.bits) best = { blocks: [{ tokens: whole.tokens, ps: s, pe: e }], bits: whole.bits };
   for (let round = 1; round < o.rounds && ws.meter.work < ws.meter.limit; round++) {
-    const next = splitAndRefine(g, raw, s, e, joinTokens(best.blocks), o, ws);
+    const next = splitAndRefine(g, raw, s, e, joinTokens(best.blocks), o, ws, cache, 1);
     if (next.bits >= best.bits) break;
     best = next;
   }
