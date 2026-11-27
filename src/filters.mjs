@@ -8,15 +8,8 @@ const LOG2 = (() => {
   return t;
 })();
 
-/**
- * Screening work by zlib level: [calls, input bytes, dictionary bytes, output bytes]. A deterministic measure of its
- * time (main.ts models it from these counts).
- */
-export const screenWork = {};
-export function zcount(level, n, dict, out) {
-  const r = (screenWork[level] ??= [0, 0, 0, 0]);
-  r[0]++; r[1] += n; r[2] += dict; r[3] += out;
-}
+/** zlib calls, the bytes they wrote and (main's whole-image trials) read: a deterministic measure of screening work. */
+export const screenWork = { calls: 0, out: 0, quick: 0 };
 
 function rowOf(all, t, y, height, stride) {
   return all.subarray((t * height + y) * stride, (t * height + y + 1) * stride);
@@ -80,7 +73,7 @@ function heuristic(all, height, stride, kind) {
  * Brute force: each row's five filterings compressed by zlib after the `context` bytes written before it; the
  * smallest kept (ties to the previous type).
  */
-function brute(all, height, stride, { level = 4, context = 32768, strategy = constants.Z_DEFAULT_STRATEGY } = {}) {
+export function brute(all, height, stride, { level = 4, context = 32768, strategy = constants.Z_DEFAULT_STRATEGY, zero = false } = {}) {
   const types = new Uint8Array(height);
   const row1 = stride + 1;
   const raw = new Uint8Array(height * row1);
@@ -90,26 +83,41 @@ function brute(all, height, stride, { level = 4, context = 32768, strategy = con
     const at = y * row1;
     const before = raw.subarray(Math.max(0, at - context), at);
     let best = Infinity;
-    let type = 0;
-    for (let t = 0; t < 5; t++) {
+    const forced = zero ? zeroRow(all, y, height, stride, prevType) : -1;
+    let type = forced;
+    for (let t = 0; t < 5 && forced < 0; t++) {
       trial[0] = t;
       trial.set(rowOf(all, t, y, height, stride), 1);
       const opts = { level, memLevel: 9, strategy };
       if (before.length > 0) opts.dictionary = before;
+      screenWork.calls++;
       let cost = deflateSync(trial, opts).length;
-      zcount(level, trial.length, before.length, cost);
+      screenWork.out += cost;
       if (t === prevType) cost -= 0.5;
       if (cost < best) {
         best = cost;
         type = t;
       }
     }
+    if (type < 0) type = 0;
     types[y] = type;
     prevType = type;
     raw[at] = type;
     raw.set(rowOf(all, type, y, height, stride), at + 1);
   }
   return types;
+}
+
+/** A filter type turning row y into all zeros (the previous row's type first), or -1. */
+function zeroRow(all, y, height, stride, prevType) {
+  for (let k = 0; k < 5; k++) {
+    const t = k === 0 ? prevType : k <= prevType ? k - 1 : k;
+    const row = rowOf(all, t, y, height, stride);
+    let zero = true;
+    for (let i = 0; i < stride && zero; i++) zero = row[i] === 0;
+    if (zero) return t;
+  }
+  return -1;
 }
 
 /** Writes rows [y0, y1) of `types` into buf from `at` (each row behind its filter byte). */
@@ -126,27 +134,40 @@ function zlibCost(raw, at, n, level, context, buf) {
   const before = raw.subarray(Math.max(0, at - context), at);
   const opts = { level, memLevel: 9 };
   if (before.length > 0) opts.dictionary = before;
+  screenWork.calls++;
   const z = deflateSync(buf.subarray(0, n), opts).length;
-  zcount(level, n, before.length, z);
+  screenWork.out += z;
   return z;
+}
+
+function sameTypes(x, y, y0, y1) {
+  for (let i = y0; i < y1; i++) if (x[i] !== y[i]) return false;
+  return true;
 }
 
 /**
  * Strips: rows taken `rows` at a time, every row of a strip one filter, the five compressed by zlib at `level` after
  * the `context` bytes written before the strip; the smallest kept (ties to the previous strip's type).
  */
-function strips(all, height, stride, { rows = 16, level = 6, context = 32768, ahead = 0, extra = [] } = {}) {
+function strips(all, height, stride, { rows = 16, level = 6, context = 32768, ahead = 0, extra = [], fixed = [0, 1, 2, 3, 4] } = {}) {
   const row1 = stride + 1, types = new Uint8Array(height), raw = new Uint8Array(height * row1), buf = new Uint8Array((rows + ahead) * row1);
-  const candidates = [0, 1, 2, 3, 4].map((t) => new Uint8Array(height).fill(t));
+  const candidates = fixed.map((t) => new Uint8Array(height).fill(t));
   for (const strategy of extra) candidates.push(chooseFilters(all, height, stride, strategy));
   let prev = 0;
   for (let y0 = 0; y0 < height; y0 += rows) {
     const y1 = Math.min(height, y0 + rows), ye = Math.min(height, y1 + ahead), at = y0 * row1;
     let best = Infinity, pick = 0;
+    const sizes = [];
     for (let c = 0; c < candidates.length; c++) {
-      types.set(candidates[c].subarray(y0, ye), y0);
-      fillRows(buf, 0, all, types, y0, ye, height, stride);
-      const cost = zlibCost(raw, at, (ye - y0) * row1, level, context, buf) - (c === prev ? 0.5 : 0);
+      let same = -1;
+      for (let d = 0; d < c && same < 0; d++) if (sameTypes(candidates[c], candidates[d], y0, ye)) same = d;
+      if (same >= 0) sizes.push(sizes[same]);
+      else {
+        types.set(candidates[c].subarray(y0, ye), y0);
+        fillRows(buf, 0, all, types, y0, ye, height, stride);
+        sizes.push(zlibCost(raw, at, (ye - y0) * row1, level, context, buf));
+      }
+      const cost = sizes[c] - (c === prev ? 0.5 : 0);
       if (cost < best) { best = cost; pick = c; }
     }
     types.set(candidates[pick].subarray(y0, y1), y0);
@@ -209,7 +230,7 @@ function dupUp(all, height, stride) {
   return types;
 }
 
-const EDGE = { refine: { rows: 24, level: 8, context: 8192, extra: ['pairs'] }, rows: 4, ahead: 8, level: 6, context: 8192, passes: 1, near: 8 };
+const EDGE = { refine: { rows: 24, level: 9, extra: ['pairs'] }, rows: 4, ahead: 8, level: 6, passes: 1, near: 8 };
 
 /**
  * Filter types for `strategy`: 0..4 (fixed), 'minsum', 'entropy', 'pairs', 'brute', 'brute9', 'dupup', 'edge' (pairs-aware
@@ -222,7 +243,7 @@ export function chooseFilters(all, height, stride, strategy) {
   if (strategy === 'dupup') return dupUp(all, height, stride);
   if (typeof strategy === 'object' && strategy.refine !== undefined) return refineFilters(all, height, stride, chooseFilters(all, height, stride, strategy.refine), strategy);
   if (typeof strategy === 'object') return strips(all, height, stride, strategy);
-  if (strategy === 'brute') return brute(all, height, stride, { context: 32768, level: 4 });
+  if (strategy === 'brute') return brute(all, height, stride);
   if (strategy === 'brute9') return brute(all, height, stride, { level: 9 });
   return heuristic(all, height, stride, strategy);
 }

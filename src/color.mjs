@@ -215,7 +215,8 @@ export const chunkBytes = (form) => (form.plte ? 12 + form.plte.length : 0) + (f
 export function formsOf(rgba, width, height) {
   const { opaque, grey, colours, u32 } = analyse(rgba);
   const forms = [];
-  if (colours !== null) {
+  const key = opaque ? null : transparentKey(rgba, grey);
+  if (colours !== null && !(grey && (opaque || key !== null))) {
     const k = colours.length;
     const idOf = new Map(colours.map((c) => [c.word, c.id]));
     const ids = new Uint8Array(u32.length);
@@ -233,7 +234,6 @@ export function formsOf(rgba, width, height) {
     for (const order of ['count', 'luminance', 'tsp', 'seen']) forms.push(paletteForm(colours, ids, order, w, 'plte-' + order));
   }
   if (colours === null || grey) {
-    const key = opaque ? null : transparentKey(rgba, grey);
     let ct;
     let trns = null;
     if (grey) {
