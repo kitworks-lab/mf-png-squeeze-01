@@ -29,28 +29,42 @@ function huffBits(freq) {
   return out;
 }
 
-/** Shortest path over raw[ps, pe) under model m; returns tokens {len, dist} (dist 0: literal byte len). */
+/**
+ * Shortest path over raw[ps, pe) under model m; returns tokens {len, dist} (dist 0: literal byte len). Inside a run of
+ * maximal matches (258 bytes here and at the position before) a position relaxes its literal and each edge at its full
+ * length only, so every alignment through the run stays reachable at a few steps a byte.
+ */
 function parse(g, raw, ps, pe, m, ws) {
   const n = pe - ps, gs = g.start, off = g.offset, el = g.len, ed = g.dist;
   const { cost, bl, bd } = ws, lit = m.lit, lenC = m.len, distC = m.dist;
+  const dsym = DIST_SYM;
   cost.fill(Infinity, 0, n + 1);
   cost[0] = 0;
   for (let i = ps, prevMax = 0; i < pe; i++) {
     const k = i - ps, c = cost[k], lim = pe - i;
     const t = c + lit[raw[i]];
     if (t < cost[k + 1]) { cost[k + 1] = t; bl[k + 1] = 1; bd[k + 1] = 0; }
+    const e0 = off[i - gs], e1 = off[i - gs + 1];
+    if (prevMax === 258 && e1 > e0 && el[e1 - 1] === 258 && lim >= 258) {
+      for (let e = e0; e < e1; e++) {
+        const L = el[e], D = ed[e], v = c + distC[dsym[D]] + lenC[L];
+        if (v < cost[k + L]) { cost[k + L] = v; bl[k + L] = L; bd[k + L] = D; }
+      }
+      continue;
+    }
     let prev = 2;
-    for (let e = off[i - gs], e1 = off[i - gs + 1]; e < e1 && prev < lim; e++) {
-      const L = el[e] < lim ? el[e] : lim;
+    for (let e = e0; e < e1; e++) {
+      let L = el[e];
+      if (L > lim) L = lim;
       if (L <= prev) continue;
-      const D = ed[e], dc = c + distC[DIST_SYM[D]];
+      const D = ed[e], dc = c + distC[dsym[D]];
       for (let l = prev + 1; l <= L; l++) {
         const v = dc + lenC[l];
         if (v < cost[k + l]) { cost[k + l] = v; bl[k + l] = l; bd[k + l] = D; }
       }
       prev = L;
+      if (prev >= lim) break;
     }
-    if (prev === 258 && prevMax === 258) i += 257;
     prevMax = prev;
   }
   let cnt = 0;
@@ -62,7 +76,6 @@ function parse(g, raw, ps, pe, m, ws) {
   }
   return { len: tl, dist: td };
 }
-
 function randomize(freq, rng) {
   for (let i = 0; i < freq.length; i++) {
     rng.s = (Math.imul(rng.s, 1103515245) + 12345) >>> 0;
@@ -71,7 +84,7 @@ function randomize(freq, rng) {
 }
 
 /** Iterated cost-model refinement on raw[ps, pe): the tokens with the smallest exact single-block size. */
-function optimizeRange(g, raw, ps, pe, iterations, init, ws) {
+function optimizeRange(g, raw, ps, pe, iterations, init, ws, seed = 1, patience = Infinity, minGain = 0) {
   let best = null;
   const consider = (tokens) => {
     const f = countFreqs(tokens), bits = calcBlockBits(f.lit, f.dist, pe - ps, 1);
@@ -80,8 +93,9 @@ function optimizeRange(g, raw, ps, pe, iterations, init, ws) {
   };
   let { f } = consider(init ?? parse(g, raw, ps, pe, FIXED_MODEL, ws));
   let sl = Float64Array.from(f.lit), sd = Float64Array.from(f.dist), last = -1;
-  const rng = { s: 1 };
-  for (let it = 0; it < iterations; it++) {
+  const rng = { s: seed };
+  for (let it = 0, stale = 0; it < iterations && stale < patience; it++) {
+    const before = best.bits;
     const r = consider(parse(g, raw, ps, pe, modelOf(entropyBits(sl), entropyBits(sd)), ws));
     if (it > 3 && r.bits === last) {
       sl = Float64Array.from(best.lit); sd = Float64Array.from(best.dist);
@@ -92,6 +106,7 @@ function optimizeRange(g, raw, ps, pe, iterations, init, ws) {
       for (let i = 0; i < 30; i++) sd[i] = r.f.dist[i] + 0.5 * sd[i];
     }
     last = r.bits;
+    stale = best.bits < before - before * minGain ? 0 : stale + 1;
   }
   consider(parse(g, raw, ps, pe, modelOf(huffBits(best.lit), huffBits(best.dist)), ws));
   return best;
@@ -150,32 +165,56 @@ function splitPoints(tokens, pos, maxBlocks) {
 
 const sliceTokens = (t, a, b) => ({ len: t.len.slice(a, b), dist: t.dist.slice(a, b) });
 
-/** Blocks [{tokens, ps, pe}] for the segment raw[s, e). */
-function optimizeSegment(raw, s, e, o, ws) {
-  const g = extractMatchGraph(raw, s, e, o);
-  const whole = optimizeRange(g, raw, s, e, o.iterations, null, ws);
-  const tk = whole.tokens, T = tk.len.length, pos = new Uint32Array(T + 1);
+/** Blocks [{tokens, ps, pe}] for raw[s, e) from the tokens `tk` of the whole: split, each block re-optimized; and bits. */
+function splitAndRefine(g, raw, s, e, tk, o, ws) {
+  const T = tk.len.length, pos = new Uint32Array(T + 1);
   for (let i = 0; i < T; i++) pos[i + 1] = pos[i] + (tk.dist[i] ? tk.len[i] : 1);
   const splits = o.maxBlocks > 1 ? splitPoints(tk, pos, o.maxBlocks) : [];
-  if (!splits.length) return [{ tokens: tk, ps: s, pe: e }];
   const blocks = [];
   let total = 0;
   for (let i = 0; i <= splits.length; i++) {
     const a = i === 0 ? 0 : splits[i - 1], b = i === splits.length ? T : splits[i];
-    const r = optimizeRange(g, raw, s + pos[a], s + pos[b], o.blockIterations, sliceTokens(tk, a, b), ws);
+    const r = optimizeRange(g, raw, s + pos[a], s + pos[b], splits.length ? o.blockIterations : 0, sliceTokens(tk, a, b), ws, o.seed);
     blocks.push({ tokens: r.tokens, ps: s + pos[a], pe: s + pos[b] });
     total += r.bits;
   }
-  return total < whole.bits ? blocks : [{ tokens: tk, ps: s, pe: e }];
+  return { blocks, bits: total };
 }
 
+const joinTokens = (blocks) => {
+  let n = 0;
+  for (const b of blocks) n += b.tokens.len.length;
+  const len = new Uint16Array(n), dist = new Uint16Array(n);
+  for (let i = 0, at = 0; i < blocks.length; at += blocks[i].tokens.len.length, i++) {
+    len.set(blocks[i].tokens.len, at);
+    dist.set(blocks[i].tokens.dist, at);
+  }
+  return { len, dist };
+};
+
+/**
+ * Blocks [{tokens, ps, pe}] for the segment raw[s, e): the whole optimized as one block, then split and each block
+ * re-optimized; with o.rounds > 1 the blocks' tokens seed the next round's split, kept while it saves bits.
+ */
+function optimizeSegment(raw, s, e, o, ws) {
+  const g = extractMatchGraph(raw, s, e, o);
+  const whole = optimizeRange(g, raw, s, e, o.iterations, null, ws, o.seed, o.patience, o.minGain);
+  let best = splitAndRefine(g, raw, s, e, whole.tokens, o, ws);
+  if (whole.bits <= best.bits) best = { blocks: [{ tokens: whole.tokens, ps: s, pe: e }], bits: whole.bits };
+  for (let round = 1; round < o.rounds; round++) {
+    const next = splitAndRefine(g, raw, s, e, joinTokens(best.blocks), o, ws);
+    if (next.bits >= best.bits) break;
+    best = next;
+  }
+  return best.blocks;
+}
 /** The smallest zlib stream found for raw: the optimal parser, or zlib -9 (default / filtered) when smaller. */
 export function deflateOptimal(raw, opts = {}) {
   const n = raw.length;
   const o = {
     iterations: opts.iterations ?? (n <= 1_000_000 ? 12 : 8), maxBlocks: opts.maxBlocks ?? 15,
     blockIterations: opts.blockIterations ?? 5, segment: opts.segment ?? 1 << 20,
-    stride: opts.stride ?? 0, bpp: opts.bpp ?? 0, chain3: opts.chain3, chain4: opts.chain4,
+    stride: opts.stride ?? 0, bpp: opts.bpp ?? 0, depth: opts.depth, seed: opts.seed ?? 1, patience: opts.patience ?? Infinity, minGain: opts.minGain ?? 0, rounds: opts.rounds ?? 1,
   };
   const bw = new BitWriter(Math.max(1024, n >> 2));
   bw.writeBits(0x78, 8); bw.writeBits(0xda, 8);

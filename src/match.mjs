@@ -1,8 +1,8 @@
 // Match graph: every position's Pareto-optimal (length, smallest distance) LZ77 edges, packed in flat pools.
+// Matches come from a binary-tree match finder (LZMA's bt) and PNG-shaped probes: for each length, the closest position.
 export const WSIZE = 32768;
-const WMASK = WSIZE - 1, MAXM = 258;
-const hash3 = (raw, i) => Math.imul((raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2], 0x9e3779b1) >>> 17;
-const hash4 = (raw, i) => Math.imul((raw[i] << 24) | (raw[i + 1] << 16) | (raw[i + 2] << 8) | raw[i + 3], 0x9e3779b1) >>> 16;
+const WMASK = WSIZE - 1, MAXM = 258, HBITS = 16;
+const hash3 = (raw, i) => Math.imul((raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2], 0x9e3779b1) >>> (32 - HBITS);
 
 /** rle[i - lo] = run of bytes equal to raw[i] starting at i (capped at 258), for i in [lo, hi). */
 export function runLengths(raw, lo, hi) {
@@ -11,9 +11,19 @@ export function runLengths(raw, lo, hi) {
   return rle;
 }
 
-/** Length of the match of raw[pos..] against raw[p..], at most maxLen, skipping whole runs at once. */
-export function matchLen(raw, rle, lo, p, pos, maxLen) {
-  let len = 0;
+/** per[i - lo] = how many bytes from i on repeat the byte p before them (raw[k] === raw[k - p]), capped at 258. */
+export function periodicRuns(raw, lo, hi, p) {
+  const per = new Uint16Array(hi - lo);
+  for (let i = hi - 1; i >= lo; i--) {
+    if (i - p < 0 || raw[i] !== raw[i - p]) continue;
+    const next = i + 1 < hi ? per[i + 1 - lo] : 0;
+    per[i - lo] = next < MAXM ? next + 1 : MAXM;
+  }
+  return per;
+}
+
+/** Length of the match of raw[pos..] against raw[p..] from `len` on, at most maxLen, skipping whole runs at once. */
+export function matchLen(raw, rle, lo, p, pos, maxLen, len = 0) {
   while (len < maxLen) {
     const a = p + len, b = pos + len;
     if (raw[a] !== raw[b]) break;
@@ -24,73 +34,98 @@ export function matchLen(raw, rle, lo, p, pos, maxLen) {
   return len < maxLen ? len : maxLen;
 }
 
-/** PNG-shaped distances worth probing directly: pixel left, row up, two rows up, eight rows up. */
+/** PNG-shaped distances worth probing directly: pixel left, two pixels left, one, two, four and eight rows up. */
 export function strideProbes(stride, bpp) {
   const out = [];
-  if (bpp > 0) out.push(bpp);
-  if (stride > 0) for (const m of [1, 2, 8]) out.push(m * (stride + 1));
-  return Int32Array.from(new Set(out.filter((d) => d >= 1 && d <= WSIZE)).values()).sort();
+  if (bpp > 0) out.push(bpp, 2 * bpp);
+  if (stride > 0) for (const m of [1, 2, 4, 8]) out.push(m * (stride + 1));
+  return Int32Array.from(new Set(out.filter((d) => d >= 1 && d < WSIZE)).values()).sort();
 }
 
 /** A finder over raw with lookback from `lo` and run lengths valid up to `hi`. */
 export function createFinder(raw, lo, hi, opts = {}) {
+  const bpp = opts.bpp ?? 0;
   return {
-    raw, lo, rle: runLengths(raw, lo, hi),
-    chain3: opts.chain3 ?? 128, chain4: opts.chain4 ?? 64,
-    probes: strideProbes(opts.stride ?? 0, opts.bpp ?? 0),
-    head3: new Int32Array(1 << 15).fill(-1), prev3: new Int32Array(WSIZE).fill(-1),
-    head4: new Int32Array(1 << 16).fill(-1), prev4: new Int32Array(WSIZE).fill(-1),
+    raw, lo, hi, rle: runLengths(raw, lo, hi),
+    period: bpp > 1 ? bpp : 0, per: bpp > 1 ? periodicRuns(raw, lo, hi, bpp) : null,
+    depth: opts.depth ?? 96,
+    probes: strideProbes(opts.stride ?? 0, bpp),
+    head: new Int32Array(1 << HBITS).fill(-1), son: new Int32Array(2 * WSIZE).fill(-1),
     cd: new Int32Array(512), cl: new Int32Array(512),
   };
 }
 
-/** Adds position i to the hash chains (long-run interiors are skipped: only a run's last full-length start matters). */
-export function insertAt(f, i) {
-  const { raw, rle, lo } = f;
-  if (i + 3 > raw.length) return;
-  if (rle[i - lo] >= MAXM && i + 1 - lo < rle.length && rle[i + 1 - lo] >= MAXM) return;
-  const h = hash3(raw, i);
-  f.prev3[i & WMASK] = f.head3[h]; f.head3[h] = i;
-  if (i + 4 > raw.length) return;
-  const g = hash4(raw, i);
-  f.prev4[i & WMASK] = f.head4[g]; f.head4[g] = i;
+/** True when position i is inside a long run (of period 1 or bpp) whose matches are known without a search. */
+function interior(f, i) {
+  const k = i - f.lo;
+  if (k + 1 >= f.rle.length) return false;
+  if (f.rle[k] >= MAXM && f.rle[k + 1] >= MAXM) return true;
+  return f.per !== null && f.per[k] >= MAXM && f.per[k + 1] >= MAXM;
 }
 
-/** Fills outLen/outDist from `at` with the Pareto pairs at pos (lengths and distances strictly increasing); returns count. */
-export function findMatchesAt(f, pos, end, outLen, outDist, at = 0) {
-  const { raw, rle, lo, cd, cl } = f;
-  const maxLen = Math.min(MAXM, end - pos);
-  if (maxLen < 3) return 0;
-  if (pos > 0 && raw[pos - 1] === raw[pos] && rle[pos - lo] >= maxLen) { outLen[at] = maxLen; outDist[at] = 1; return 1; }
-  let k = 0;
-  for (let j = 0; j < f.probes.length; j++) {
-    const d = f.probes[j];
-    if (pos - d < 0) break;
-    const len = matchLen(raw, rle, lo, pos - d, pos, maxLen);
-    if (len >= 3) { cd[k] = d; cl[k++] = len; }
-  }
-  if (pos + 4 <= raw.length) {
-    let best = 2, p = f.head4[hash4(raw, pos)];
-    for (let depth = f.chain4; p >= 0 && pos - p <= WSIZE && depth-- > 0; ) {
-      if (raw[p + best] === raw[pos + best]) {
-        const len = matchLen(raw, rle, lo, p, pos, maxLen);
-        if (len > best) { cd[k] = pos - p; cl[k++] = best = len; if (len >= maxLen) break; }
+/**
+ * Inserts position pos into the binary tree, recording into cd/cl from k on each strictly longer match met on the way
+ * (when `record`); returns the new count.
+ */
+function treeInsert(f, pos, record, k) {
+  const { raw, rle, lo, son, cd, cl } = f;
+  const limit = Math.min(MAXM, f.hi - pos);
+  if (limit < 3) return k;
+  const h = hash3(raw, pos);
+  let cur = f.head[h];
+  f.head[h] = pos;
+  let ptr1 = (pos & WMASK) << 1, ptr0 = ptr1 + 1, len0 = 0, len1 = 0, best = 2;
+  for (let depth = f.depth; ; ) {
+    const delta = pos - cur;
+    if (cur < 0 || delta >= WSIZE || depth-- === 0) { son[ptr0] = -1; son[ptr1] = -1; return k; }
+    const pair = (cur & WMASK) << 1;
+    let len = len0 < len1 ? len0 : len1;
+    if (raw[cur + len] === raw[pos + len]) {
+      len = matchLen(raw, rle, lo, cur, pos, limit, len + 1);
+      if (len > best) {
+        best = len;
+        if (record) { cd[k] = delta; cl[k++] = len; }
       }
-      const next = f.prev4[p & WMASK];
-      if (next >= p) break;
-      p = next;
+      if (len >= limit) { son[ptr1] = son[pair]; son[ptr0] = son[pair + 1]; return k; }
     }
+    if (raw[cur + len] < raw[pos + len]) { son[ptr1] = cur; ptr1 = pair + 1; cur = son[ptr1]; len1 = len; }
+    else { son[ptr0] = cur; ptr0 = pair; cur = son[ptr0]; len0 = len; }
   }
-  {
-    const b0 = raw[pos], b1 = raw[pos + 1], b2 = raw[pos + 2];
-    let p = f.head3[hash3(raw, pos)];
-    for (let depth = f.chain3; p >= 0 && pos - p <= WSIZE && depth-- > 0; ) {
-      if (raw[p] === b0 && raw[p + 1] === b1 && raw[p + 2] === b2) { cd[k] = pos - p; cl[k++] = matchLen(raw, rle, lo, p, pos, maxLen); break; }
-      const next = f.prev3[p & WMASK];
-      if (next >= p) break;
-      p = next;
+}
+
+/** Adds position i to the tree without recording matches (long-run interiors are skipped). */
+export function insertAt(f, i) {
+  if (!interior(f, i)) treeInsert(f, i, false, 0);
+}
+
+/** Fills outLen/outDist from `at` with the Pareto pairs at pos (lengths and distances strictly increasing) and inserts pos; returns count. */
+export function findMatchesAt(f, pos, end, outLen, outDist, at = 0) {
+  const { raw, rle, lo, cd, cl, per, period } = f;
+  const maxLen = Math.min(MAXM, end - pos);
+  const inside = interior(f, pos);
+  if (maxLen < 3) { if (!inside) treeInsert(f, pos, false, 0); return 0; }
+  let k = 0;
+  if (pos > 0 && raw[pos - 1] === raw[pos] && rle[pos - lo] >= maxLen) {
+    if (!inside) treeInsert(f, pos, false, 0);
+    outLen[at] = maxLen; outDist[at] = 1; return 1;
+  }
+  if (per !== null && pos >= period && per[pos - lo] >= maxLen) {
+    for (let d = 1; d < period; d++) {
+      const len = matchLen(raw, rle, lo, pos - d, pos, maxLen);
+      if (len >= 3) { cd[k] = d; cl[k++] = len; }
     }
+    cd[k] = period; cl[k++] = maxLen;
+    if (!inside) treeInsert(f, pos, false, 0);
+  } else {
+    for (let j = 0; j < f.probes.length; j++) {
+      const d = f.probes[j];
+      if (pos - d < 0) break;
+      const len = per !== null && d === period ? Math.min(per[pos - lo], maxLen) : matchLen(raw, rle, lo, pos - d, pos, maxLen);
+      if (len >= 3) { cd[k] = d; cl[k++] = len; }
+    }
+    k = inside ? k : treeInsert(f, pos, true, k);
   }
+  for (let i = 0; i < k; i++) if (cl[i] > maxLen) cl[i] = maxLen;
   for (let i = 1; i < k; i++) {
     const d = cd[i], l = cl[i];
     let j = i - 1;
@@ -101,7 +136,6 @@ export function findMatchesAt(f, pos, end, outLen, outDist, at = 0) {
   for (let i = 0, best = 2; i < k; i++) if (cl[i] > best) { best = cl[i]; outLen[at + n] = best; outDist[at + n++] = cd[i]; }
   return n;
 }
-
 /**
  * Scans [start, end) once (lookback window from start - 32768) and returns
  * {start, end, offset: Uint32Array(n + 1), len: Uint16Array, dist: Uint16Array, count}: edges of position start + i
@@ -113,17 +147,15 @@ export function extractMatchGraph(raw, start = 0, end = raw.length, opts = {}) {
   const offset = new Uint32Array(n + 1);
   let cap = Math.max(4096, n * 2), len = new Uint16Array(cap), dist = new Uint16Array(cap), ne = 0;
   for (let i = lo; i < end; i++) {
-    if (i >= start) {
-      offset[i - start] = ne;
-      if (ne + 512 > cap) {
-        cap = Math.ceil(cap * 1.5) + 512;
-        const nl = new Uint16Array(cap), nd = new Uint16Array(cap);
-        nl.set(len.subarray(0, ne)); nd.set(dist.subarray(0, ne));
-        len = nl; dist = nd;
-      }
-      ne += findMatchesAt(f, i, end, len, dist, ne);
+    if (i < start) { insertAt(f, i); continue; }
+    offset[i - start] = ne;
+    if (ne + 512 > cap) {
+      cap = Math.ceil(cap * 1.5) + 512;
+      const nl = new Uint16Array(cap), nd = new Uint16Array(cap);
+      nl.set(len.subarray(0, ne)); nd.set(dist.subarray(0, ne));
+      len = nl; dist = nd;
     }
-    insertAt(f, i);
+    ne += findMatchesAt(f, i, end, len, dist, ne);
   }
   offset[n] = ne;
   return { start, end, offset, len: len.slice(0, ne), dist: dist.slice(0, ne), count: ne };

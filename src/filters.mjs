@@ -1,5 +1,6 @@
 // Per-row filter selection. Every strategy reads allFiltered's five filterings and returns Uint8Array(height) of types.
 import { deflateSync, constants } from 'node:zlib';
+import { assemble } from './png.mjs';
 
 const LOG2 = (() => {
   const t = new Float64Array(1 << 16);
@@ -100,9 +101,100 @@ function brute(all, height, stride, { level = 4, context = 32768, strategy = con
   return types;
 }
 
-/** Filter types for `strategy`: 0..4 (fixed), 'minsum', 'entropy', 'pairs', 'brute', 'brute9'. */
+/** Writes rows [y0, y1) of `types` into buf from `at` (each row behind its filter byte). */
+function fillRows(buf, at, all, types, y0, y1, height, stride) {
+  for (let y = y0; y < y1; y++) {
+    const t = types[y], o = at + (y - y0) * (stride + 1);
+    buf[o] = t;
+    buf.set(rowOf(all, t, y, height, stride), o + 1);
+  }
+}
+
+/** zlib's bytes for raw[at, at + n) after up to `context` bytes of raw before it. */
+function zlibCost(raw, at, n, level, context, buf) {
+  const before = raw.subarray(Math.max(0, at - context), at);
+  const opts = { level, memLevel: 9 };
+  if (before.length > 0) opts.dictionary = before;
+  return deflateSync(buf.subarray(0, n), opts).length;
+}
+
+/**
+ * Strips: rows taken `rows` at a time, every row of a strip one filter, the five compressed by zlib at `level` after
+ * the `context` bytes written before the strip; the smallest kept (ties to the previous strip's type).
+ */
+function strips(all, height, stride, { rows = 16, level = 6, context = 32768 } = {}) {
+  const row1 = stride + 1, types = new Uint8Array(height), raw = new Uint8Array(height * row1), buf = new Uint8Array(rows * row1);
+  let prevType = 0;
+  for (let y0 = 0; y0 < height; y0 += rows) {
+    const y1 = Math.min(height, y0 + rows), at = y0 * row1;
+    let best = Infinity, type = 0;
+    for (let t = 0; t < 5; t++) {
+      types.fill(t, y0, y1);
+      fillRows(buf, 0, all, types, y0, y1, height, stride);
+      const cost = zlibCost(raw, at, (y1 - y0) * row1, level, context, buf) - (t === prevType ? 0.5 : 0);
+      if (cost < best) { best = cost; type = t; }
+    }
+    types.fill(type, y0, y1);
+    fillRows(raw, at, all, types, y0, y1, height, stride);
+    prevType = type;
+  }
+  return types;
+}
+
+/**
+ * Refines `types` in place: each block of `rows` rows tries the five filters, weighed by zlib on the block and the
+ * `ahead` rows after it (the current types there) after the bytes before it; `passes` sweeps top to bottom.
+ */
+export function refineFilters(all, height, stride, types, { rows = 4, ahead = 16, level = 6, context = 32768, passes = 2 } = {}) {
+  const row1 = stride + 1, buf = new Uint8Array((rows + ahead) * row1);
+  const raw = assemble(all, types, height, stride);
+  for (let pass = 0; pass < passes; pass++) {
+    let changed = 0;
+    for (let y0 = 0; y0 < height; y0 += rows) {
+      const y1 = Math.min(height, y0 + rows), ye = Math.min(height, y1 + ahead), at = y0 * row1;
+      const save = types.slice(y0, y1);
+      fillRows(buf, 0, all, types, y1, ye, height, stride);
+      buf.copyWithin((y1 - y0) * row1, 0, (ye - y1) * row1);
+      let best = Infinity, type = -1;
+      for (let t = 0; t < 5; t++) {
+        types.fill(t, y0, y1);
+        fillRows(buf, 0, all, types, y0, y1, height, stride);
+        const uniform = save.every((v) => v === t);
+        const cost = zlibCost(raw, at, (ye - y0) * row1, level, context, buf) - (uniform ? 0.5 : 0);
+        if (cost < best) { best = cost; type = t; }
+      }
+      types.set(save, y0);
+      if (!save.every((v) => v === type)) {
+        types.fill(type, y0, y1);
+        fillRows(raw, at, all, types, y0, y1, height, stride);
+        changed++;
+      }
+    }
+    if (changed === 0) break;
+  }
+  return types;
+}
+
+/** Unfiltered rows, but Up (all zeros) for each row equal to the one above it. */
+function dupUp(all, height, stride) {
+  const types = new Uint8Array(height);
+  for (let y = 1; y < height; y++) {
+    const row = rowOf(all, 2, y, height, stride);
+    let zero = true;
+    for (let i = 0; i < stride && zero; i++) zero = row[i] === 0;
+    if (zero) types[y] = 2;
+  }
+  return types;
+}
+
+/**
+ * Filter types for `strategy`: 0..4 (fixed), 'minsum', 'entropy', 'pairs', 'brute', 'brute9', 'dupup', or an object
+ * {rows, level, context} for strips of rows.
+ */
 export function chooseFilters(all, height, stride, strategy) {
   if (typeof strategy === 'number') return new Uint8Array(height).fill(strategy);
+  if (strategy === 'dupup') return dupUp(all, height, stride);
+  if (typeof strategy === 'object') return strips(all, height, stride, strategy);
   if (strategy === 'brute') return brute(all, height, stride);
   if (strategy === 'brute9') return brute(all, height, stride, { level: 9 });
   return heuristic(all, height, stride, strategy);
